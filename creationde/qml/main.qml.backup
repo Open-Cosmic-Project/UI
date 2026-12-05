@@ -1,0 +1,130 @@
+// Estructura de archivos QML para CreationDE
+
+import QtQuick 2.15
+import QtQuick.Controls 2.15
+import QtQuick.Layouts 1.15
+
+ApplicationWindow {
+    id: window
+    visible: true
+    width: 800
+    height: 600
+    title: "CreationDE - CosmicOS"
+    
+    // Fondo con efecto Liquid Glass
+    Rectangle {
+        anchors.fill: parent
+        color: "#80000000" // Semi-transparente para efecto de vidrio
+        
+        // Efecto de vidrio liquido
+        Rectangle {
+            anchors.fill: parent
+            color: "transparent"
+            border.color: "#80FFFFFF"
+            border.width: 1
+            radius: 20
+            
+            // Gradiente suave para efecto de vidrio
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.5; color: "#40FFFFFF" }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
+        }
+    }
+    
+    // Barra de estado
+    Rectangle {
+        anchors.top: parent.top
+        width: parent.width
+        height: 50
+        color: "#80000000"
+        
+        RowLayout {
+            anchors.fill: parent
+            spacing: 10
+            
+            Text {
+                text: "CosmicOS"
+                font.pixelSize: 16
+                font.bold: true
+                color: "white"
+                verticalAlignment: Text.AlignVCenter
+                Layout.leftMargin: 10
+            }
+            
+            Item { Layout.fillWidth: true }
+            
+            Row {
+                spacing: 5
+                
+                // Indicadores de estado
+                Rectangle {
+                    width: 20
+                    height: 20
+                    color: "green"
+                    radius: 10
+                }
+                
+                Text {
+                    text: "WiFi"
+                    color: "white"
+                    font.pixelSize: 12
+                }
+            }
+        }
+    }
+    
+    // Lanzador de aplicaciones
+    GridView {
+        anchors.top: parent.top
+        anchors.topMargin: 50
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 50
+        anchors.left: parent.left
+        anchors.right: parent.right
+        
+        cellWidth: 100
+        cellHeight: 120
+        
+        model: ListModel {
+            ListElement { name: "App 1"; icon: "app1.png" }
+            ListElement { name: "App 2"; icon: "app2.png" }
+            ListElement { name: "App 3"; icon: "app3.png" }
+            ListElement { name: "App 4"; icon: "app4.png" }
+        }
+        
+        delegate: Item {
+            width: GridView.view.cellWidth
+            height: GridView.view.cellHeight
+            
+            Column {
+                anchors.centerIn: parent
+                
+                Rectangle {
+                    width: 60
+                    height: 60
+                    radius: 15
+                    color: "#80FFFFFF"
+                    border.color: "white"
+                    border.width: 1
+                    
+                    // Efecto de brillo para tipo Liquid Glass
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "transparent" }
+                        GradientStop { position: 0.5; color: "#80FFFFFF" }
+                        GradientStop { position: 1.0; color: "transparent" }
+                    }
+                }
+                
+                Text {
+                    text: name
+                    color: "white"
+                    font.pixelSize: 12
+                    horizontalAlignment: Text.AlignHCenter
+                    width: parent.width
+                }
+            }
+        }
+    }
+}
