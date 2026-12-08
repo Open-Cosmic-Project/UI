@@ -1,50 +1,114 @@
-//! PhanteonWM — Compositor Wayland de CosmicOS
-//!
-//! Alcance acordado en CosmicOS spec secciones 7.5, 9.1, 9.2 y 9.3:
-//! - Compositor Wayland móvil basado en Smithay (Rust).
-//! - Asigna a cada app su propio socket Wayland mediante wp-security-context-v1.
-//! - Protocolos privilegiados (overlays, input virtual, capturas) exclusivos para el sistema.
-//! - Ruta de renderizado principal con Vulkan (KMS DRM) y fallback a GLES/llvmpipe.
-//! - Supervisión de ventanas con ping/pong xdg_wm_base; si no responden solicita reinicio a kernel.root.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![deny(warnings)]
 
 use std::env;
 use std::process::exit;
 
+use phanteonwm::backend::{self, BackendKind};
+use phanteonwm::state::CompositorConfig;
+use smithay::utils::Transform;
+
 fn main() {
-    env_logger::init();
-    
-    println!("[PhanteonWM] Iniciando compositor Wayland para CosmicOS...");
-    println!("[PhanteonWM] Versión: 0.2.8 (incremental test)");
-    println!("[PhanteonWM] Inicializando backend DRM/KMS y Vulkan...");
-    println!("[PhanteonWM] wp-security-context-v1 habilitado para aislamiento por app.");
-    
-    // Parse command line arguments
-    let args: Vec<String> = env::args().collect();
-    
-    if args.len() > 1 && args[1] == "--help" {
-        println!("\nUso: phanteonwm [opciones]");
-        println!("Opciones:");
-        println!("  --help     Muestra esta ayuda");
-        println!("  --version  Muestra la versión");
-        println!("  --debug    Modo debug detallado");
-        println!("");
-        exit(0);
+    let mut config = CompositorConfig::default();
+    let mut backend = BackendKind::Auto;
+    let mut debug_log = false;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_help();
+                exit(0);
+            }
+            "--version" | "-v" => {
+                println!(
+                    "PhanteonWM v{} (product={}, channel={})",
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("COSMICOS_PRODUCT").unwrap_or("phone"),
+                    option_env!("COSMICOS_CHANNEL").unwrap_or("eventhorizon")
+                );
+                exit(0);
+            }
+            "--debug" => debug_log = true,
+            "--mobile" => config.mobile_layout = true,
+            "--desktop" => config.mobile_layout = false,
+            "--backend" => {
+                let val = args.next().unwrap_or_else(|| {
+                    eprintln!("Error: --backend requiere un valor (auto|drm|winit|headless)");
+                    exit(2);
+                });
+                backend = BackendKind::parse(&val).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    exit(2);
+                });
+            }
+            "--socket" => {
+                let val = args.next().unwrap_or_else(|| {
+                    eprintln!("Error: --socket requiere un nombre de socket");
+                    exit(2);
+                });
+                config.socket_name = Some(val);
+            }
+            "--scale" => {
+                let val = args.next().unwrap_or_else(|| {
+                    eprintln!("Error: --scale requiere un número decimal");
+                    exit(2);
+                });
+                config.initial_scale = val.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("Error: escala inválida '{val}'");
+                    exit(2);
+                });
+            }
+            "--rotate" => {
+                let val = args.next().unwrap_or_else(|| {
+                    eprintln!("Error: --rotate requiere 0|90|180|270");
+                    exit(2);
+                });
+                config.transform = match val.as_str() {
+                    "0" => Transform::Normal,
+                    "90" => Transform::_90,
+                    "180" => Transform::_180,
+                    "270" => Transform::_270,
+                    _ => {
+                        eprintln!("Error: rotación inválida '{val}' (usa 0, 90, 180 o 270)");
+                        exit(2);
+                    }
+                };
+            }
+            other => {
+                eprintln!("Opción desconocida: {other}");
+                print_help();
+                exit(2);
+            }
+        }
     }
-    
-    if args.len() > 1 && args[1] == "--version" {
-        println!("PhanteonWM v0.2.8");
-        exit(0);
+
+    let default_level = if debug_log { "debug" } else { "info" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_level)).init();
+
+    log::info!(
+        "[PhanteonWM] Iniciando compositor Wayland de CosmicOS (modo={})",
+        if config.mobile_layout { "móvil" } else { "escritorio" }
+    );
+
+    if let Err(err) = backend::run(config, backend) {
+        log::error!("[PhanteonWM] Error fatal en compositor: {}", err);
+        exit(1);
     }
-    
-    println!("[PhanteonWM] Inicialización completa. Esperando conexiones de clientes...");
-    println!("[PhanteonWM] Protocolo de seguridad: wp-security-context-v1 activo");
-    println!("[PhanteonWM] Supervisión de ventanas: xdg_wm_base ping/pong habilitado");
-    
-    // This is a simplified version that shows the structure
-    // The actual Smithay implementation would go here with proper state management
-    
-    loop {
-        // Main event loop - in a real implementation this would process Wayland events
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
+}
+
+fn print_help() {
+    println!(
+        "\nUso: phanteonwm [opciones]\n\
+         Opciones:\n  \
+           --help              Muestra esta ayuda\n  \
+           --version           Muestra versión y canal\n  \
+           --backend <tipo>    auto | drm | winit | headless\n  \
+           --socket <nombre>   Nombre del socket Wayland principal\n  \
+           --mobile / --desktop Modo de disposición de ventanas\n  \
+           --scale <factor>    Factor de escala fraccional inicial\n  \
+           --rotate <grados>   Rotación inicial (0, 90, 180, 270)\n  \
+           --debug             Habilita logs detallados\n"
+    );
 }
