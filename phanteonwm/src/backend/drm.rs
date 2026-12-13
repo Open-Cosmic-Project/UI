@@ -5,36 +5,67 @@
 //! Cumple `Docs/CosmicOS-spec.md` §5.4, §9.2 y §9.3:
 //! - Adquiere control maestro KMS mediante `libseat` (heredando pantalla desde `cosmic-splash`).
 //! - Usa únicamente `/dev/dri/card*` dentro del compositor (las apps solo acceden a render nodes).
-//! - Ofrece renderizado software directo sobre `DumbBuffer` cuando Mesa/GBM aún no está
-//!   presente (como en QEMU o etapas tempranas), dibujando buffers `wl_shm` con alfa.
+//!
+//! Dos presentadores (se elige al arrancar):
+//! - **Vulkan** (por defecto): `VulkanAllocator` de smithay asigna los buffers del swapchain y los exporta
+//!   como dmabuf; `smithay-renderer-vulkan` (`NativeRenderer`) dibuja en ellos; un exportador PRIME propio
+//!   (`PrimeExporter`) los convierte en framebuffers KMS y `DrmCompositor` hace el resto (planos, damage,
+//!   page flips). Es la dirección que funciona con Venus (virtio-gpu): **Vulkan asigna, KMS importa**.
+//!   GBM NO asigna: el recurso de virgl no es un blob y Venus no puede importarlo.
+//! - **Software** (respaldo): composición por CPU sobre `DumbBuffer`, como antes. Se usa si Vulkan no
+//!   arranca o si `PHANTEON_RENDERER=software`.
 
-use std::error::Error;
-use std::os::unix::io::OwnedFd;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    error::Error,
+    fmt,
+    os::unix::io::OwnedFd,
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use smithay::{
     backend::{
-        allocator::Fourcc,
+        allocator::{
+            Buffer as AllocBuffer, Fourcc, Modifier,
+            dmabuf::AsDmabuf,
+            gbm::GbmDevice,
+            vulkan::{ImageUsageFlags, VulkanAllocator, VulkanImage},
+        },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmSurface, PlaneConfig, PlaneState,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, Framebuffer, NodeType, PlaneConfig,
+            PlaneState,
+            compositor::{DrmCompositor, FrameFlags},
+            exporter::{ExportBuffer, ExportFramebuffer},
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::{
+            Bind, Color32F,
+            element::{
+                AsRenderElements, Kind,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            },
+        },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, primary_gpu},
+        vulkan::{Instance, PhysicalDevice, version::Version},
     },
-    desktop::layer_map_for_output,
+    desktop::{LayerSurface, Window, layer_map_for_output},
     reexports::{
         calloop::EventLoop,
         drm::{
-            buffer::Buffer as DrmBufferTrait,
-            control::{Device as ControlDevice, Mode, connector, crtc, dumbbuffer::DumbBuffer as RawDumbBuffer, framebuffer},
+            buffer::{Buffer as DrmBufferTrait, PlanarBuffer},
+            control::{
+                Device as ControlDevice, FbCmd2Flags, Mode, connector, crtc, dumbbuffer::DumbBuffer as RawDumbBuffer,
+                framebuffer,
+            },
         },
         input::Libinput,
         rustix::fs::OFlags,
         wayland_server::{Display, protocol::wl_surface::WlSurface},
     },
-    utils::{DeviceFd, Point, Rectangle, Size, Transform},
+    utils::{DeviceFd, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, with_states},
         seat::WaylandFocus,
@@ -42,18 +73,330 @@ use smithay::{
         shm,
     },
 };
+use smithay_renderer_vulkan::{NativeRenderer, VulkanRenderer};
 
 use crate::backend::setup_wayland_sources;
 use crate::input::handle_input_event;
 use crate::state::{CompositorConfig, PhanteonState};
+
+type VkElement = WaylandSurfaceRenderElement<NativeRenderer>;
+type VkCompositor = DrmCompositor<VulkanAllocator, PrimeExporter, (), DrmDeviceFd>;
+
+// ---------------------------------------------------------------------------------------------
+// Exportador PRIME: VkImage (dmabuf exportado por Vulkan) -> framebuffer KMS
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct PrimeError(String);
+
+impl fmt::Display for PrimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exportador PRIME: {}", self.0)
+    }
+}
+impl Error for PrimeError {}
+
+/// Framebuffer KMS respaldado por un dmabuf importado con `drmPrimeFDToHandle`.
+#[derive(Debug)]
+pub struct PrimeFramebuffer {
+    fb: framebuffer::Handle,
+    format: drm_fourcc_alias::DrmFormat,
+    drm: DrmDeviceFd,
+}
+
+mod drm_fourcc_alias {
+    pub use smithay::backend::allocator::Format as DrmFormat;
+}
+
+impl Drop for PrimeFramebuffer {
+    fn drop(&mut self) {
+        if let Err(err) = self.drm.destroy_framebuffer(self.fb) {
+            log::warn!("[PhanteonWM/DRM] no se pudo destruir el framebuffer {:?}: {err}", self.fb);
+        }
+    }
+}
+
+impl AsRef<framebuffer::Handle> for PrimeFramebuffer {
+    fn as_ref(&self) -> &framebuffer::Handle {
+        &self.fb
+    }
+}
+
+impl Framebuffer for PrimeFramebuffer {
+    fn format(&self) -> drm_fourcc_alias::DrmFormat {
+        self.format
+    }
+}
+
+/// Descripción de un buffer de un solo plano para `drmModeAddFB2`.
+struct PrimePlanar {
+    size: (u32, u32),
+    format: Fourcc,
+    modifier: Option<Modifier>,
+    pitch: u32,
+    offset: u32,
+    handle: smithay::reexports::drm::buffer::Handle,
+}
+
+impl PlanarBuffer for PrimePlanar {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn format(&self) -> Fourcc {
+        self.format
+    }
+    fn modifier(&self) -> Option<Modifier> {
+        self.modifier
+    }
+    fn pitches(&self) -> [u32; 4] {
+        [self.pitch, 0, 0, 0]
+    }
+    fn handles(&self) -> [Option<smithay::reexports::drm::buffer::Handle>; 4] {
+        [Some(self.handle), None, None, None]
+    }
+    fn offsets(&self) -> [u32; 4] {
+        [self.offset, 0, 0, 0]
+    }
+}
+
+/// Variante opaca de un formato con alfa (el compositor lo pide cuando el buffer no tiene transparencia).
+fn opaque_variant(code: Fourcc) -> Fourcc {
+    match code {
+        Fourcc::Argb8888 => Fourcc::Xrgb8888,
+        Fourcc::Abgr8888 => Fourcc::Xbgr8888,
+        Fourcc::Argb2101010 => Fourcc::Xrgb2101010,
+        Fourcc::Abgr2101010 => Fourcc::Xbgr2101010,
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrimeExporter;
+
+impl ExportFramebuffer<VulkanImage> for PrimeExporter {
+    type Framebuffer = PrimeFramebuffer;
+    type Error = PrimeError;
+
+    fn add_framebuffer(
+        &self,
+        drm: &DrmDeviceFd,
+        buffer: ExportBuffer<'_, VulkanImage>,
+        use_opaque: bool,
+    ) -> Result<Option<Self::Framebuffer>, Self::Error> {
+        #[allow(irrefutable_let_patterns)]
+        let ExportBuffer::Allocator(image) = buffer
+        else {
+            // buffers de clientes (scanout directo): todavía no
+            return Ok(None);
+        };
+
+        let dmabuf = image.export().map_err(|e| PrimeError(format!("export dmabuf: {e}")))?;
+        if dmabuf.num_planes() != 1 {
+            return Ok(None);
+        }
+        let fd = dmabuf.handles().next().ok_or_else(|| PrimeError("dmabuf sin fd".into()))?;
+        let pitch = dmabuf.strides().next().unwrap_or(0);
+        let offset = dmabuf.offsets().next().unwrap_or(0);
+        let fmt = AllocBuffer::format(&dmabuf);
+
+        let handle = drm
+            .prime_fd_to_buffer(fd)
+            .map_err(|e| PrimeError(format!("drmPrimeFDToHandle: {e}")))?;
+
+        // Lineal/implícito: sin bandera MODIFIERS (virtio-gpu no anuncia modificadores en sus planos)
+        let explicit = Some(fmt.modifier).filter(|m| *m != Modifier::Linear && *m != Modifier::Invalid);
+        let code = if use_opaque { opaque_variant(fmt.code) } else { fmt.code };
+        let planar = PrimePlanar {
+            size: (dmabuf.width() as u32, dmabuf.height() as u32),
+            format: code,
+            modifier: explicit,
+            pitch,
+            offset,
+            handle,
+        };
+        let flags = if explicit.is_some() { FbCmd2Flags::MODIFIERS } else { FbCmd2Flags::empty() };
+        let result = drm.add_planar_framebuffer(&planar, flags);
+        // el framebuffer conserva su propia referencia al objeto GEM
+        let _ = drm.close_buffer(handle);
+        let fb = result.map_err(|e| PrimeError(format!("drmModeAddFB2: {e}")))?;
+
+        Ok(Some(PrimeFramebuffer {
+            fb,
+            format: drm_fourcc_alias::DrmFormat { code, modifier: fmt.modifier },
+            drm: drm.clone(),
+        }))
+    }
+
+    fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, VulkanImage>) -> bool {
+        matches!(buffer, ExportBuffer::Allocator(_))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentador Vulkan
+// ---------------------------------------------------------------------------------------------
+
+struct VulkanPresenter {
+    renderer: NativeRenderer,
+    compositor: VkCompositor,
+    /// hay un frame en cola esperando el vblank
+    frame_pending: bool,
+}
+
+fn init_vulkan_renderer(drm_fd: &DrmDeviceFd) -> Result<(NativeRenderer, VulkanAllocator), Box<dyn Error>> {
+    let node = DrmNode::from_file(drm_fd).ok();
+    let render_node = node
+        .as_ref()
+        .and_then(|n| n.node_with_type(NodeType::Render))
+        .and_then(Result::ok);
+
+    let mut vr = VulkanRenderer::new();
+    vr.init_from_drm_node(render_node.as_ref().or(node.as_ref()))
+        .map_err(|e| format!("VulkanRenderer: {e:?}"))?;
+    let renderer = NativeRenderer::new(vr).map_err(|e| format!("NativeRenderer: {e:?}"))?;
+
+    // Asignador de smithay (su propio VkDevice sobre la misma GPU): crea y exporta los buffers del swapchain
+    let instance = Instance::new(Version::VERSION_1_3, None).map_err(|e| format!("VkInstance: {e:?}"))?;
+    let mut phds: Vec<PhysicalDevice> = PhysicalDevice::enumerate(&instance)
+        .map_err(|e| format!("enumerar GPUs: {e:?}"))?
+        .collect();
+    if phds.is_empty() {
+        return Err("Vulkan no ve ninguna GPU".into());
+    }
+    let idx = phds
+        .iter()
+        .position(|p| matches!((p.render_node(), render_node.as_ref()), (Ok(Some(a)), Some(b)) if a == *b))
+        .unwrap_or(0);
+    let phd = phds.swap_remove(idx);
+    log::info!("[PhanteonWM/Vulkan] GPU del asignador: {}", phd.name());
+    let allocator = VulkanAllocator::new(&phd, ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::SAMPLED)
+        .map_err(|e| format!("VulkanAllocator: {e:?}"))?;
+    Ok((renderer, allocator))
+}
+
+fn try_vulkan_presenter(
+    drm_device: &mut DrmDevice,
+    drm_fd: &DrmDeviceFd,
+    state: &PhanteonState,
+    crtc_handle: crtc::Handle,
+    mode: Mode,
+    connectors: &[connector::Handle],
+) -> Result<VulkanPresenter, Box<dyn Error>> {
+    let (renderer, allocator) = init_vulkan_renderer(drm_fd)?;
+    let surface = drm_device.create_surface(crtc_handle, mode, connectors)?;
+
+    let renderer_formats: Vec<_> = Bind::<smithay::backend::allocator::dmabuf::Dmabuf>::supported_formats(&renderer)
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default();
+    log::info!("[PhanteonWM/Vulkan] formatos de render: {} (dmabuf)", renderer_formats.len());
+
+    let compositor = VkCompositor::new(
+        &state.output,
+        surface,
+        None,
+        allocator,
+        PrimeExporter,
+        [Fourcc::Xrgb8888, Fourcc::Argb8888],
+        renderer_formats,
+        drm_device.cursor_size(),
+        None::<GbmDevice<DrmDeviceFd>>,
+    )
+    .map_err(|e| format!("DrmCompositor: {e:?}"))?;
+
+    Ok(VulkanPresenter { renderer, compositor, frame_pending: false })
+}
+
+/// Elementos de la escena en orden delantero -> trasero (mismo criterio que el compositor software).
+fn scene_elements(renderer: &mut NativeRenderer, state: &PhanteonState) -> Vec<VkElement> {
+    let scale = Scale::from(state.output.current_scale().fractional_scale());
+    let mut out: Vec<VkElement> = Vec::new();
+
+    if state.session_locked {
+        if let Some(lock) = &state.lock_surface {
+            out.extend(render_elements_from_surface_tree(
+                renderer,
+                lock.wl_surface(),
+                (0, 0),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        return out;
+    }
+
+    let map = layer_map_for_output(&state.output);
+    let layer_elems = |renderer: &mut NativeRenderer, layer: &LayerSurface, out: &mut Vec<VkElement>| {
+        if let Some(geom) = map.layer_geometry(layer) {
+            let loc = geom.loc.to_physical_precise_round(scale);
+            out.extend(layer.render_elements::<VkElement>(renderer, loc, scale, 1.0));
+        }
+    };
+
+    for layer in map.layers_on(Layer::Overlay).chain(map.layers_on(Layer::Top)) {
+        layer_elems(renderer, layer, &mut out);
+    }
+
+    if !state.home_mode {
+        // el último elemento del espacio es el de más arriba
+        let windows: Vec<&Window> = state.space.elements().collect();
+        for win in windows.into_iter().rev() {
+            let loc = state.space.element_location(win).unwrap_or_default() - win.geometry().loc;
+            let loc = loc.to_physical_precise_round(scale);
+            out.extend(win.render_elements::<VkElement>(renderer, loc, scale, 1.0));
+        }
+    }
+
+    for layer in map.layers_on(Layer::Bottom).chain(map.layers_on(Layer::Background)) {
+        layer_elems(renderer, layer, &mut out);
+    }
+    out
+}
+
+fn clear_color(state: &PhanteonState) -> Color32F {
+    // 0xFF0E1729 (normal) / 0xFF080B12 (bloqueada)
+    let (r, g, b): (u8, u8, u8) = if state.session_locked { (0x08, 0x0B, 0x12) } else { (0x0E, 0x17, 0x29) };
+    Color32F::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0)
+}
+
+impl VulkanPresenter {
+    fn present(&mut self, state: &PhanteonState) -> Result<(), Box<dyn Error>> {
+        if self.frame_pending {
+            return Ok(());
+        }
+        let elements = scene_elements(&mut self.renderer, state);
+        let result = self
+            .compositor
+            .render_frame(&mut self.renderer, &elements, clear_color(state), FrameFlags::DEFAULT)
+            .map_err(|e| format!("render_frame: {e:?}"))?;
+        if !result.is_empty {
+            self.compositor.queue_frame(()).map_err(|e| format!("queue_frame: {e:?}"))?;
+            self.frame_pending = true;
+        }
+        Ok(())
+    }
+
+    fn vblank(&mut self) {
+        match self.compositor.frame_submitted() {
+            Ok(_) => self.frame_pending = false,
+            Err(err) => {
+                log::warn!("[PhanteonWM/Vulkan] frame_submitted: {err:?}");
+                self.frame_pending = false;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentador software (respaldo)
+// ---------------------------------------------------------------------------------------------
 
 struct DumbSlot {
     buffer: RawDumbBuffer,
     fb: framebuffer::Handle,
 }
 
-struct DrmDisplayTarget {
-    _drm_device: DrmDevice,
+struct SoftPresenter {
     surface: DrmSurface,
     drm_fd: DrmDeviceFd,
     mode: Mode,
@@ -62,7 +405,7 @@ struct DrmDisplayTarget {
     needs_modeset: bool,
 }
 
-impl Drop for DrmDisplayTarget {
+impl Drop for SoftPresenter {
     fn drop(&mut self) {
         for slot in &self.slots {
             let _ = self.drm_fd.destroy_framebuffer(slot.fb);
@@ -73,8 +416,31 @@ impl Drop for DrmDisplayTarget {
 
 fn create_dumb_slot(drm_fd: &DrmDeviceFd, w: u32, h: u32) -> Result<DumbSlot, Box<dyn Error>> {
     let buffer = drm_fd.create_dumb_buffer((w, h), Fourcc::Xrgb8888, 32)?;
-    let fb = drm_fd.add_framebuffer(&buffer, 24, 32)?;
+    let fb = ControlDevice::add_framebuffer(drm_fd, &buffer, 24, 32)?;
     Ok(DumbSlot { buffer, fb })
+}
+
+fn make_soft_presenter(
+    drm_device: &mut DrmDevice,
+    drm_fd: &DrmDeviceFd,
+    crtc_handle: crtc::Handle,
+    mode: Mode,
+    connectors: &[connector::Handle],
+) -> Result<SoftPresenter, Box<dyn Error>> {
+    let (w, h) = (u32::from(mode.size().0), u32::from(mode.size().1));
+    let surface = drm_device.create_surface(crtc_handle, mode, connectors)?;
+    let slot0 = create_dumb_slot(drm_fd, w, h)?;
+    let slot1 = create_dumb_slot(drm_fd, w, h)?;
+    Ok(SoftPresenter { surface, drm_fd: drm_fd.clone(), mode, slots: [slot0, slot1], front: 0, needs_modeset: true })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arranque
+// ---------------------------------------------------------------------------------------------
+
+enum Presenter {
+    Vulkan(Box<VulkanPresenter>),
+    Software(Box<SoftPresenter>),
 }
 
 /// Ejecuta PhanteonWM directamente sobre DRM/KMS con `libseat` y `libinput`.
@@ -98,32 +464,39 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
     let (crtc_handle, mode, connectors) = select_connected_output(&drm_device)?;
     let phys_size = Size::from((i32::from(mode.size().0), i32::from(mode.size().1)));
 
-    let surface = drm_device.create_surface(crtc_handle, mode, &connectors)?;
-    let slot0 = create_dumb_slot(&drm_fd, phys_size.w as u32, phys_size.h as u32)?;
-    let slot1 = create_dumb_slot(&drm_fd, phys_size.w as u32, phys_size.h as u32)?;
+    let mut state = PhanteonState::new(display.handle(), event_loop.handle(), config.clone(), phys_size);
 
-    let mut drm_target = DrmDisplayTarget {
-        _drm_device: drm_device,
-        surface,
-        drm_fd,
-        mode,
-        slots: [slot0, slot1],
-        front: 0,
-        needs_modeset: true,
+    // Elegir presentador: Vulkan salvo que se fuerce software o falle el arranque
+    let forced_soft = std::env::var("PHANTEON_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("software"));
+    let mut presenter = if forced_soft {
+        log::info!("[PhanteonWM/DRM] PHANTEON_RENDERER=software: render por CPU");
+        Presenter::Software(Box::new(make_soft_presenter(
+            &mut drm_device,
+            &drm_fd,
+            crtc_handle,
+            mode,
+            &connectors,
+        )?))
+    } else {
+        match try_vulkan_presenter(&mut drm_device, &drm_fd, &state, crtc_handle, mode, &connectors) {
+            Ok(vk) => {
+                log::info!("[PhanteonWM/DRM] Render: Vulkan (smithay-renderer-vulkan + DrmCompositor)");
+                Presenter::Vulkan(Box::new(vk))
+            }
+            Err(err) => {
+                log::error!("[PhanteonWM/DRM] Vulkan no disponible ({err}); uso render por CPU");
+                Presenter::Software(Box::new(make_soft_presenter(
+                    &mut drm_device,
+                    &drm_fd,
+                    crtc_handle,
+                    mode,
+                    &connectors,
+                )?))
+            }
+        }
     };
 
-    let mut state = PhanteonState::new(
-        display.handle(),
-        event_loop.handle(),
-        config.clone(),
-        phys_size,
-    );
-
-    let socket_name = setup_wayland_sources(
-        &event_loop,
-        &mut display,
-        config.socket_name.as_deref(),
-    )?;
+    let socket_name = setup_wayland_sources(&event_loop, &mut display, config.socket_name.as_deref())?;
 
     // Configurar libinput sobre la sesión libseat
     let mut libinput_ctx = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
@@ -137,19 +510,35 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         handle_input_event(state, event, &mut pointer_pos);
     })?;
 
-    let mut libinput_for_session = libinput_ctx;
-    event_loop.handle().insert_source(notifier, move |event, _, _state| match event {
-        SessionEvent::PauseSession => {
-            libinput_for_session.suspend();
-        }
-        SessionEvent::ActivateSession => {
-            let _ = libinput_for_session.resume();
-        }
-    })?;
+    // Eventos de sesión y de vblank llegan por callbacks; el bucle principal los consume por banderas
+    let session_active = Rc::new(Cell::new(true));
+    let session_changed = Rc::new(Cell::new(false));
+    let vblank = Rc::new(Cell::new(false));
 
-    event_loop.handle().insert_source(drm_notifier, |event, _, _state| match event {
-        DrmEvent::VBlank(_) | DrmEvent::Error(_) => {}
-    })?;
+    let mut libinput_for_session = libinput_ctx;
+    {
+        let (active, changed) = (session_active.clone(), session_changed.clone());
+        event_loop.handle().insert_source(notifier, move |event, _, _state| match event {
+            SessionEvent::PauseSession => {
+                libinput_for_session.suspend();
+                active.set(false);
+                changed.set(true);
+            }
+            SessionEvent::ActivateSession => {
+                let _ = libinput_for_session.resume();
+                active.set(true);
+                changed.set(true);
+            }
+        })?;
+    }
+
+    {
+        let vblank = vblank.clone();
+        event_loop.handle().insert_source(drm_notifier, move |event, _, _state| match event {
+            DrmEvent::VBlank(_) => vblank.set(true),
+            DrmEvent::Error(err) => log::warn!("[PhanteonWM/DRM] error de DRM: {err}"),
+        })?;
+    }
 
     log::info!(
         "[PhanteonWM/DRM] Listo ({}x{} @ {}Hz) en WAYLAND_DISPLAY={}",
@@ -160,8 +549,43 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
     );
 
     while state.running {
-        present_software_drm(&mut drm_target, &state)?;
-        state.send_frame_callbacks();
+        if session_changed.replace(false) {
+            if session_active.get() {
+                if let Err(err) = drm_device.activate(false) {
+                    log::warn!("[PhanteonWM/DRM] no se pudo reactivar el dispositivo: {err}");
+                }
+                match &mut presenter {
+                    Presenter::Vulkan(vk) => {
+                        vk.compositor.reset_buffers();
+                        vk.frame_pending = false;
+                    }
+                    Presenter::Software(sw) => sw.needs_modeset = true,
+                }
+            } else {
+                drm_device.pause();
+            }
+        }
+
+        if session_active.get() {
+            match &mut presenter {
+                Presenter::Vulkan(vk) => {
+                    if vblank.replace(false) {
+                        vk.vblank();
+                    }
+                    if let Err(err) = vk.present(&state) {
+                        log::error!("[PhanteonWM/Vulkan] {err}");
+                        vk.compositor.reset_buffers();
+                        vk.frame_pending = false;
+                    }
+                }
+                Presenter::Software(sw) => {
+                    vblank.set(false);
+                    present_software_drm(sw, &state)?;
+                }
+            }
+            state.send_frame_callbacks();
+        }
+
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
@@ -217,10 +641,11 @@ fn select_connected_output(
     Err("No se encontró ningún conector DRM conectado con modo válido".into())
 }
 
-fn present_software_drm(
-    target: &mut DrmDisplayTarget,
-    state: &PhanteonState,
-) -> Result<(), Box<dyn Error>> {
+// ---------------------------------------------------------------------------------------------
+// Composición por CPU (respaldo)
+// ---------------------------------------------------------------------------------------------
+
+fn present_software_drm(target: &mut SoftPresenter, state: &PhanteonState) -> Result<(), Box<dyn Error>> {
     let back = 1 - target.front;
     let width = target.mode.size().0 as usize;
     let height = target.mode.size().1 as usize;
@@ -228,27 +653,16 @@ fn present_software_drm(
     let fb_handle = target.slots[back].fb;
 
     {
-        let mut mapping = target
-            .drm_fd
-            .map_dumb_buffer(&mut target.slots[back].buffer)?;
+        let mut mapping = target.drm_fd.map_dumb_buffer(&mut target.slots[back].buffer)?;
         let dst = mapping.as_mut();
 
-        let clear_pixel: u32 = if state.session_locked {
-            0xFF08_0B12
-        } else {
-            0xFF0E_1729
-        };
+        let clear_pixel: u32 = if state.session_locked { 0xFF08_0B12 } else { 0xFF0E_1729 };
         fill_xrgb8888(dst, width, height, pitch, clear_pixel);
 
         compose_scene_software(dst, width, height, pitch, state);
     }
 
-    let primary_plane = target
-        .surface
-        .planes()
-        .primary
-        .first()
-        .ok_or("Sin plano primario DRM")?;
+    let primary_plane = target.surface.planes().primary.first().ok_or("Sin plano primario DRM")?;
 
     let src_rect = Rectangle::from_size(Size::from((width as f64, height as f64)));
     let dst_rect = Rectangle::from_size(Size::from((width as i32, height as i32)));
@@ -291,13 +705,7 @@ fn fill_xrgb8888(dst: &mut [u8], width: usize, height: usize, pitch: usize, argb
     }
 }
 
-fn compose_scene_software(
-    dst: &mut [u8],
-    fb_w: usize,
-    fb_h: usize,
-    fb_pitch: usize,
-    state: &PhanteonState,
-) {
+fn compose_scene_software(dst: &mut [u8], fb_w: usize, fb_h: usize, fb_pitch: usize, state: &PhanteonState) {
     if state.session_locked {
         if let Some(lock_surf) = &state.lock_surface {
             blit_wl_surface_shm(dst, fb_w, fb_h, fb_pitch, lock_surf.wl_surface(), 0, 0);
@@ -306,10 +714,7 @@ fn compose_scene_software(
     }
 
     let map = layer_map_for_output(&state.output);
-    for layer in map
-        .layers_on(Layer::Background)
-        .chain(map.layers_on(Layer::Bottom))
-    {
+    for layer in map.layers_on(Layer::Background).chain(map.layers_on(Layer::Bottom)) {
         if let Some(geom) = map.layer_geometry(layer) {
             blit_wl_surface_shm(dst, fb_w, fb_h, fb_pitch, layer.wl_surface(), geom.loc.x, geom.loc.y);
         }
@@ -379,8 +784,7 @@ fn blit_wl_surface_shm(
                     } else {
                         let inv = 255 - a;
                         for c in 0..3 {
-                            let blended =
-                                (src_slice[sp + c] as u16 * a + dst[dp + c] as u16 * inv) / 255;
+                            let blended = (src_slice[sp + c] as u16 * a + dst[dp + c] as u16 * inv) / 255;
                             dst[dp + c] = blended as u8;
                         }
                         dst[dp + 3] = 0xFF;
