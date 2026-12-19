@@ -33,6 +33,8 @@ pub fn run_headless(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         "[PhanteonWM/Headless] Escuchando Wayland en WAYLAND_DISPLAY={}",
         socket_name
     );
+    crate::backend::spawn_autostart(&config.autostart, &socket_name);
+    crate::backend::schedule_exit(&event_loop.handle(), config.exit_after);
 
     while state.running {
         event_loop.dispatch(Some(Duration::from_millis(33)), &mut state)?;

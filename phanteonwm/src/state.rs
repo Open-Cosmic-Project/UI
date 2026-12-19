@@ -3,10 +3,12 @@
 //! Estado global del compositor Wayland PhanteonWM.
 
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::{
+    backend::allocator::{Format, dmabuf::Dmabuf},
     desktop::{PopupManager, Space, Window, layer_map_for_output},
     input::{
         Seat, SeatState,
@@ -25,6 +27,7 @@ use smithay::{
     utils::{Clock, Logical, Monotonic, Rectangle, Size, Transform},
     wayland::{
         compositor::CompositorState,
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState},
         fractional_scale::FractionalScaleManagerState,
         input_method::InputMethodManagerState,
         output::OutputManagerState,
@@ -59,6 +62,10 @@ pub struct CompositorConfig {
     pub initial_scale: f64,
     /// Rotación inicial del output.
     pub transform: Transform,
+    /// Programa (y argumentos) que se lanza al estar listo el compositor (`--exec`). Vacío = ninguno.
+    pub autostart: Vec<String>,
+    /// Si es `Some`, el compositor termina solo tras ese tiempo (`--exit-after`): sirve para volver a la consola y leer logs.
+    pub exit_after: Option<std::time::Duration>,
 }
 
 impl Default for CompositorConfig {
@@ -69,6 +76,8 @@ impl Default for CompositorConfig {
             mobile_layout,
             initial_scale: 1.0,
             transform: Transform::Normal,
+            autostart: Vec::new(),
+            exit_after: None,
         }
     }
 }
@@ -93,6 +102,11 @@ pub struct PhanteonState {
     pub viewporter_state: ViewporterState,
     pub fractional_scale_state: FractionalScaleManagerState,
     pub xdg_activation_state: XdgActivationState,
+
+    // linux-dmabuf: solo se anuncia cuando el backend tiene un renderer GPU que valide los buffers
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub dmabuf_importer: Option<Rc<dyn Fn(&Dmabuf) -> bool>>,
 
     // Protocolos de aislamiento y privilegio (§9.2, §10.1, §10.3)
     pub security_context_state: SecurityContextState,
@@ -202,6 +216,9 @@ impl PhanteonState {
             viewporter_state,
             fractional_scale_state,
             xdg_activation_state,
+            dmabuf_state: DmabufState::new(),
+            dmabuf_global: None,
+            dmabuf_importer: None,
             security_context_state,
             session_lock_state,
             input_method_state,
@@ -222,6 +239,30 @@ impl PhanteonState {
             watchdog: WindowWatchdog::default(),
             gestures: EdgeGestureDetector::default(),
         }
+    }
+
+    /// Anuncia `zwp_linux_dmabuf_v1` (v4, con feedback) para que los clientes GPU presenten sin copias.
+    ///
+    /// `main_device` es el `dev_t` del nodo de render que usa el compositor, `formats` los pares
+    /// formato/modificador que el renderer sabe muestrear e `importer` valida un buffer concreto
+    /// contra el renderer (se llama al crear cada `wl_buffer` dmabuf). Debe llamarse antes de aceptar
+    /// clientes. Sin esta llamada el global no existe y los clientes usan `wl_shm`.
+    pub fn enable_dmabuf(
+        &mut self,
+        main_device: nix::libc::dev_t,
+        formats: impl IntoIterator<Item = Format>,
+        importer: Rc<dyn Fn(&Dmabuf) -> bool>,
+    ) -> std::io::Result<()> {
+        if self.dmabuf_global.is_some() {
+            return Ok(());
+        }
+        let feedback = DmabufFeedbackBuilder::new(main_device, formats).build()?;
+        let global = self
+            .dmabuf_state
+            .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+        self.dmabuf_global = Some(global);
+        self.dmabuf_importer = Some(importer);
+        Ok(())
     }
 
     /// Inserta un nuevo cliente Wayland asociado opcionalmente a un `SecurityContext`.
@@ -307,6 +348,7 @@ impl PhanteonState {
                 .filter(|win| win.wl_surface().as_deref() == Some(wl))
                 .cloned()
                 .collect();
+            let is_app_window = !matched.is_empty();
             for win in matched {
                 if let Some(toplevel) = win.toplevel() {
                     toplevel.with_pending_state(|st| {
@@ -328,8 +370,38 @@ impl PhanteonState {
                     self.watchdog.set_app_frozen(&app_id, false);
                     self.active_app_id = Some(app_id);
                 }
+            }
+            // Toda ventana de app en primer plano saca al sistema de home, aunque su `app_id`
+            // aún no se conozca: el cliente lo declara DESPUÉS de crear el toplevel.
+            if is_app_window {
                 self.home_mode = false;
             }
+        }
+    }
+
+    /// Recoge el `app_id` cuando el cliente lo declara (o lo cambia) tras crear el toplevel.
+    pub fn refresh_app_id(&mut self, surface: &WlSurface) {
+        let Some(win) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().as_deref() == Some(surface))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(app_id) = self.window_app_id(&win) else {
+            return;
+        };
+        if let Some(toplevel) = win.toplevel() {
+            self.watchdog.update_app_id(&toplevel.client(), &app_id);
+        }
+        let focused = self.keyboard.current_focus().as_ref() == Some(surface);
+        if focused && !self.home_mode && self.active_app_id.as_deref() != Some(app_id.as_str()) {
+            if let Some(prev) = self.active_app_id.take() {
+                self.watchdog.set_app_frozen(&prev, true);
+            }
+            self.watchdog.set_app_frozen(&app_id, false);
+            self.active_app_id = Some(app_id);
         }
     }
 

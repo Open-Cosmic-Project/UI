@@ -36,6 +36,8 @@ struct WatchedClient {
     pending_since: Option<Instant>,
     pending_serial: Option<Serial>,
     restart_requested: bool,
+    /// App congelada (segundo plano): no puede contestar `pong`, así que no se supervisa.
+    frozen: bool,
 }
 
 /// Supervisor de capacidad de respuesta de clientes Wayland y ciclo de vida en segundo plano.
@@ -71,6 +73,7 @@ impl WindowWatchdog {
             pending_since: None,
             pending_serial: None,
             restart_requested: false,
+            frozen: false,
         });
     }
 
@@ -114,6 +117,10 @@ impl WindowWatchdog {
         let mut unresponsive = Vec::new();
 
         for idx in 0..self.clients.len() {
+            // Una app congelada no responde por diseño: ni se sondea ni se reinicia.
+            if self.clients[idx].frozen {
+                continue;
+            }
             let timed_out = {
                 let entry = &self.clients[idx];
                 matches!(entry.pending_since, Some(since) if now.duration_since(since) >= self.timeout)
@@ -154,9 +161,18 @@ impl WindowWatchdog {
     }
 
     /// Solicita congelar (`Freeze`) o descongelar (`Thaw`) una app al pasar a segundo plano (§9.2).
-    pub fn set_app_frozen(&self, app_id: &str, frozen: bool) {
+    pub fn set_app_frozen(&mut self, app_id: &str, frozen: bool) {
         if app_id.is_empty() {
             return;
+        }
+        for entry in self.clients.iter_mut().filter(|c| c.app_id == app_id) {
+            entry.frozen = frozen;
+            // Al congelar o descongelar se descarta cualquier ping en vuelo: el plazo empieza de cero.
+            entry.pending_since = None;
+            if let Some(serial) = entry.pending_serial.take() {
+                self.serial_to_idx.remove(&u32::from(serial));
+            }
+            entry.restart_requested = false;
         }
         let op = if frozen {
             ServiceOperation::Freeze

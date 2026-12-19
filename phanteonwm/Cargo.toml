@@ -41,3 +41,8 @@ serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 nix = { workspace = true }
+
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

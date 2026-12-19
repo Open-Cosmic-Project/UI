@@ -16,7 +16,7 @@
 //!   arranca o si `PHANTEON_RENDERER=software`.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     error::Error,
     fmt,
     os::unix::io::OwnedFd,
@@ -28,8 +28,8 @@ use std::{
 use smithay::{
     backend::{
         allocator::{
-            Buffer as AllocBuffer, Fourcc, Modifier,
-            dmabuf::AsDmabuf,
+            Allocator, Buffer as AllocBuffer, Fourcc, Modifier,
+            dmabuf::{AsDmabuf, Dmabuf},
             gbm::GbmDevice,
             vulkan::{ImageUsageFlags, VulkanAllocator, VulkanImage},
         },
@@ -41,7 +41,7 @@ use smithay::{
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            Bind, Color32F,
+            Bind, Color32F, ImportDma,
             element::{
                 AsRenderElements, Kind,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
@@ -80,7 +80,42 @@ use crate::input::handle_input_event;
 use crate::state::{CompositorConfig, PhanteonState};
 
 type VkElement = WaylandSurfaceRenderElement<NativeRenderer>;
-type VkCompositor = DrmCompositor<VulkanAllocator, PrimeExporter, (), DrmDeviceFd>;
+type VkCompositor = DrmCompositor<ImplicitAsLinear, PrimeExporter, (), DrmDeviceFd>;
+
+/// Envoltorio del asignador de smithay para virtio-gpu.
+///
+/// Los planos de virtio-gpu no anuncian modificadores, así que `DrmCompositor` pide el modificador
+/// implícito (`Invalid`). Vulkan solo acepta modificadores explícitos y descarta `Invalid`, con lo que
+/// el asignador devolvía `UnsupportedFormat` y el compositor caía al render por CPU. Aquí traducimos
+/// `Invalid` a `Linear`, que sí se puede escanear desde virtio-gpu (el exportador ya lo trata como
+/// «sin modificador»).
+pub struct ImplicitAsLinear(VulkanAllocator);
+
+impl Allocator for ImplicitAsLinear {
+    type Buffer = VulkanImage;
+    type Error = <VulkanAllocator as Allocator>::Error;
+
+    fn create_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: Fourcc,
+        modifiers: &[Modifier],
+    ) -> Result<VulkanImage, Self::Error> {
+        if modifiers.contains(&Modifier::Invalid) {
+            let mut list: Vec<Modifier> = modifiers.iter().copied().filter(|m| *m != Modifier::Invalid).collect();
+            if !list.contains(&Modifier::Linear) {
+                list.push(Modifier::Linear);
+            }
+            let result = self.0.create_buffer(width, height, fourcc, &list);
+            if let Err(e) = &result {
+                log::warn!("[PhanteonWM/Vulkan] asignador: {fourcc:?} {width}x{height} con {list:?} falló: {e}");
+            }
+            return result;
+        }
+        self.0.create_buffer(width, height, fourcc, modifiers)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Exportador PRIME: VkImage (dmabuf exportado por Vulkan) -> framebuffer KMS
@@ -237,26 +272,45 @@ impl ExportFramebuffer<VulkanImage> for PrimeExporter {
 // ---------------------------------------------------------------------------------------------
 
 struct VulkanPresenter {
-    renderer: NativeRenderer,
+    /// Compartido con el importador de linux-dmabuf (mismo hilo; los préstamos nunca se solapan)
+    renderer: Rc<RefCell<NativeRenderer>>,
+    /// `dev_t` del nodo de render: dispositivo principal que se anuncia en el feedback de dmabuf
+    main_device: nix::libc::dev_t,
     compositor: VkCompositor,
     /// hay un frame en cola esperando el vblank
     frame_pending: bool,
+    /// fotogramas enviados a KMS (solo para el diagnóstico)
+    frames_queued: u64,
 }
 
-fn init_vulkan_renderer(drm_fd: &DrmDeviceFd) -> Result<(NativeRenderer, VulkanAllocator), Box<dyn Error>> {
+fn init_vulkan_renderer(
+    drm_fd: &DrmDeviceFd,
+) -> Result<(NativeRenderer, ImplicitAsLinear, nix::libc::dev_t), Box<dyn Error>> {
     let node = DrmNode::from_file(drm_fd).ok();
     let render_node = node
         .as_ref()
         .and_then(|n| n.node_with_type(NodeType::Render))
         .and_then(Result::ok);
 
+    let main_device = render_node
+        .as_ref()
+        .or(node.as_ref())
+        .map(DrmNode::dev_id)
+        .ok_or("no se pudo resolver el dispositivo DRM principal")?;
+
+    let t0 = std::time::Instant::now();
+    let stage = |what: &str| log::info!("[PhanteonWM/Vulkan] +{} ms: {what}", t0.elapsed().as_millis());
+    stage("creando VulkanRenderer");
     let mut vr = VulkanRenderer::new();
     vr.init_from_drm_node(render_node.as_ref().or(node.as_ref()))
         .map_err(|e| format!("VulkanRenderer: {e:?}"))?;
+    stage("VulkanRenderer listo, creando NativeRenderer");
     let renderer = NativeRenderer::new(vr).map_err(|e| format!("NativeRenderer: {e:?}"))?;
+    stage("NativeRenderer listo, creando VkInstance del asignador");
 
     // Asignador de smithay (su propio VkDevice sobre la misma GPU): crea y exporta los buffers del swapchain
     let instance = Instance::new(Version::VERSION_1_3, None).map_err(|e| format!("VkInstance: {e:?}"))?;
+    stage("VkInstance del asignador creada, enumerando GPUs");
     let mut phds: Vec<PhysicalDevice> = PhysicalDevice::enumerate(&instance)
         .map_err(|e| format!("enumerar GPUs: {e:?}"))?
         .collect();
@@ -269,9 +323,11 @@ fn init_vulkan_renderer(drm_fd: &DrmDeviceFd) -> Result<(NativeRenderer, VulkanA
         .unwrap_or(0);
     let phd = phds.swap_remove(idx);
     log::info!("[PhanteonWM/Vulkan] GPU del asignador: {}", phd.name());
+    stage("creando VulkanAllocator (segundo VkDevice)");
     let allocator = VulkanAllocator::new(&phd, ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::SAMPLED)
         .map_err(|e| format!("VulkanAllocator: {e:?}"))?;
-    Ok((renderer, allocator))
+    stage("VulkanAllocator listo");
+    Ok((renderer, ImplicitAsLinear(allocator), main_device))
 }
 
 fn try_vulkan_presenter(
@@ -282,7 +338,8 @@ fn try_vulkan_presenter(
     mode: Mode,
     connectors: &[connector::Handle],
 ) -> Result<VulkanPresenter, Box<dyn Error>> {
-    let (renderer, allocator) = init_vulkan_renderer(drm_fd)?;
+    let (renderer, allocator, main_device) = init_vulkan_renderer(drm_fd)?;
+    log::info!("[PhanteonWM/Vulkan] creando superficie DRM");
     let surface = drm_device.create_surface(crtc_handle, mode, connectors)?;
 
     let renderer_formats: Vec<_> = Bind::<smithay::backend::allocator::dmabuf::Dmabuf>::supported_formats(&renderer)
@@ -290,6 +347,7 @@ fn try_vulkan_presenter(
         .unwrap_or_default();
     log::info!("[PhanteonWM/Vulkan] formatos de render: {} (dmabuf)", renderer_formats.len());
 
+    log::info!("[PhanteonWM/Vulkan] creando DrmCompositor");
     let compositor = VkCompositor::new(
         &state.output,
         surface,
@@ -303,7 +361,13 @@ fn try_vulkan_presenter(
     )
     .map_err(|e| format!("DrmCompositor: {e:?}"))?;
 
-    Ok(VulkanPresenter { renderer, compositor, frame_pending: false })
+    Ok(VulkanPresenter {
+        renderer: Rc::new(RefCell::new(renderer)),
+        main_device,
+        compositor,
+        frame_pending: false,
+        frames_queued: 0,
+    })
 }
 
 /// Elementos de la escena en orden delantero -> trasero (mismo criterio que el compositor software).
@@ -364,14 +428,23 @@ impl VulkanPresenter {
         if self.frame_pending {
             return Ok(());
         }
-        let elements = scene_elements(&mut self.renderer, state);
+        let mut renderer = self.renderer.borrow_mut();
+        let elements = scene_elements(&mut renderer, state);
         let result = self
             .compositor
-            .render_frame(&mut self.renderer, &elements, clear_color(state), FrameFlags::DEFAULT)
+            .render_frame(&mut *renderer, &elements, clear_color(state), FrameFlags::DEFAULT)
             .map_err(|e| format!("render_frame: {e:?}"))?;
         if !result.is_empty {
             self.compositor.queue_frame(()).map_err(|e| format!("queue_frame: {e:?}"))?;
             self.frame_pending = true;
+            self.frames_queued += 1;
+            if self.frames_queued <= 3 || self.frames_queued % 600 == 0 {
+                log::info!(
+                    "[PhanteonWM/Vulkan] fotograma {} enviado a la pantalla ({} elementos)",
+                    self.frames_queued,
+                    elements.len()
+                );
+            }
         }
         Ok(())
     }
@@ -496,6 +569,18 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // linux-dmabuf solo si hay renderer GPU; con el respaldo por CPU los clientes usan wl_shm
+    if let Presenter::Vulkan(vk) = &presenter {
+        let formats: Vec<_> = vk.renderer.borrow().dmabuf_formats().iter().copied().collect();
+        let renderer = vk.renderer.clone();
+        let importer: Rc<dyn Fn(&Dmabuf) -> bool> =
+            Rc::new(move |dmabuf| renderer.borrow_mut().import_dmabuf(dmabuf, None).is_ok());
+        match state.enable_dmabuf(vk.main_device, formats, importer) {
+            Ok(()) => log::info!("[PhanteonWM/DRM] linux-dmabuf anunciado (v4, render node {})", vk.main_device),
+            Err(err) => log::warn!("[PhanteonWM/DRM] sin linux-dmabuf: {err}"),
+        }
+    }
+
     let socket_name = setup_wayland_sources(&event_loop, &mut display, config.socket_name.as_deref())?;
 
     // Configurar libinput sobre la sesión libseat
@@ -547,6 +632,8 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         mode.vrefresh(),
         socket_name
     );
+    crate::backend::spawn_autostart(&config.autostart, &socket_name);
+    crate::backend::schedule_exit(&event_loop.handle(), config.exit_after);
 
     while state.running {
         if session_changed.replace(false) {

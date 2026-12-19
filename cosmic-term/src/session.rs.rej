@@ -1,0 +1,17 @@
+--- ui/cosmic-term/src/session.rs	2026-12-19 16:04:48.065031568 -0500
++++ ui/cosmic-term/src/session.rs	2026-12-19 15:59:15.624266290 -0500
+@@ -151,12 +145,8 @@
+ }
+ 
+ /// Shells que se prueban, en orden, cuando no se pide uno explícito.
+-///
+-/// `csh` va primero a propósito: en CosmicOS `/bin/sh` es un enlace a `csh` (un zsh), y arrancado con el
+-/// nombre `sh` entra en modo de emulación POSIX, que rechaza los nombres con punto como
+-/// `.term.extensions` («not an identifier») y deja la consulta de terminal a medias.
+-const SHELL_CANDIDATES: [&str; 8] =
+-    ["/bin/csh", "/usr/bin/csh", "/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/ash"];
++const SHELL_CANDIDATES: [&str; 7] =
++    ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/csh", "/usr/bin/csh", "/bin/ash"];
+ 
+ fn is_executable_file(path: &str) -> bool {
+     use std::os::unix::fs::PermissionsExt;

@@ -76,6 +76,21 @@ fn main() {
                     }
                 };
             }
+            "--exit-after" => {
+                let secs = args.next().and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or_else(|| {
+                    eprintln!("Error: --exit-after requiere un número de segundos mayor que 0");
+                    exit(2);
+                });
+                config.exit_after = Some(std::time::Duration::from_secs(secs));
+            }
+            "--exec" => {
+                // Todo lo que sigue es el programa y sus argumentos.
+                config.autostart = args.by_ref().collect();
+                if config.autostart.is_empty() {
+                    eprintln!("Error: --exec requiere un programa (y sus argumentos)");
+                    exit(2);
+                }
+            }
             other => {
                 eprintln!("Opción desconocida: {other}");
                 print_help();
@@ -109,6 +124,8 @@ fn print_help() {
            --mobile / --desktop Modo de disposición de ventanas\n  \
            --scale <factor>    Factor de escala fraccional inicial\n  \
            --rotate <grados>   Rotación inicial (0, 90, 180, 270)\n  \
-           --debug             Habilita logs detallados\n"
+           --debug             Habilita logs detallados\n  \
+           --exit-after <seg>  Termina solo tras N segundos (para volver a la consola)\n  \
+           --exec <prog> [args] Lanza un cliente al estar listo (debe ir al final)\n"
     );
 }

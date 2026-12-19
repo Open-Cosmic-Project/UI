@@ -49,6 +49,8 @@ pub fn run_winit(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         initial_size.w,
         initial_size.h
     );
+    crate::backend::spawn_autostart(&config.autostart, &socket_name);
+    crate::backend::schedule_exit(&event_loop.handle(), config.exit_after);
 
     let mut pointer_pos: Point<f64, smithay::utils::Logical> = Point::from((
         f64::from(initial_size.w) / 2.0,

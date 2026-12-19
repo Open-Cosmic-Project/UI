@@ -1,0 +1,26 @@
+[package]
+name = "cosmic-term"
+version = "0.0.1"
+edition = "2024"
+description = "Emulador de terminal de CosmicOS (prototipo): núcleo alacritty_terminal + iced"
+license = "Apache-2.0"
+
+[lib]
+name = "cosmic_term"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cosmic-term"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+# El núcleo (PTY, parser, teclas, filtro APC) no depende de iced y se prueba sin GUI:
+#   cargo test -p cosmic-term --no-default-features
+gui = ["dep:iced"]
+
+[dependencies]
+alacritty_terminal = "0.26"
+libc = "0.2"
+iced = { version = "0.14", optional = true, features = ["canvas", "tokio", "advanced"] }

@@ -252,3 +252,69 @@ pub fn render_gles_scene(
     let _ = frame.finish()?;
     Ok(())
 }
+
+/// Programa el cierre del compositor (`--exit-after`).
+pub fn schedule_exit(handle: &smithay::reexports::calloop::LoopHandle<'static, PhanteonState>, after: Option<std::time::Duration>) {
+    let Some(d) = after else { return };
+    let r = handle.insert_source(Timer::from_duration(d), |_, _, state| {
+        log::info!("[PhanteonWM] --exit-after: tiempo cumplido, cerrando");
+        state.running = false;
+        TimeoutAction::Drop
+    });
+    if let Err(err) = r {
+        log::warn!("[PhanteonWM] --exit-after: no se pudo programar: {err}");
+    }
+}
+
+/// Lanza el cliente pedido con `--exec` apuntando al socket recién creado. Pensado para imágenes de
+/// desarrollo (p.ej. abrir una terminal al arrancar). El proceso hijo hereda el entorno salvo `DISPLAY`.
+pub fn spawn_autostart(cmd: &[String], socket_name: &str) {
+    let Some((prog, args)) = cmd.split_first() else { return };
+    match std::process::Command::new(prog)
+        .args(args)
+        .env("WAYLAND_DISPLAY", socket_name)
+        .env_remove("DISPLAY")
+        .spawn()
+    {
+        Ok(mut child) => {
+            let (prog, pid) = (prog.clone(), child.id());
+            log::info!("[PhanteonWM] --exec: lanzado {prog} (pid {pid}) en WAYLAND_DISPLAY={socket_name}");
+            // Un hilo recoge el estado de salida (evita zombis) y lo deja en el log.
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) => log::info!("[PhanteonWM] --exec: {prog} terminó ({status})"),
+                Err(err) => log::warn!("[PhanteonWM] --exec: no se pudo esperar a {prog}: {err}"),
+            });
+        }
+        Err(err) => log::error!("[PhanteonWM] --exec: no se pudo lanzar {prog}: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::spawn_autostart;
+
+    #[test]
+    fn autostart_runs_the_client_with_the_socket_in_its_environment() {
+        let out = std::env::temp_dir().join(format!("pwm-autostart-{}", std::process::id()));
+        let script = format!("printf '%s|%s' \"$WAYLAND_DISPLAY\" \"${{DISPLAY-sin}}\" > {}", out.display());
+        spawn_autostart(&["/bin/sh".into(), "-c".into(), script], "pwm-test-sock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(&out) {
+                if !s.is_empty() {
+                    got = s;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(got, "pwm-test-sock|sin");
+    }
+
+    #[test]
+    fn empty_command_does_nothing() {
+        spawn_autostart(&[], "x");
+    }
+}

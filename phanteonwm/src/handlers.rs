@@ -5,8 +5,11 @@
 use std::os::unix::io::OwnedFd;
 
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_fractional_scale,
+    backend::{
+        allocator::{Buffer as _, dmabuf::Dmabuf},
+        renderer::utils::on_commit_buffer_handler,
+    },
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale,
     delegate_input_method_manager, delegate_layer_shell, delegate_output, delegate_seat,
     delegate_security_context, delegate_session_lock, delegate_shm, delegate_text_input_manager,
     delegate_viewporter, delegate_virtual_keyboard_manager, delegate_xdg_activation,
@@ -24,6 +27,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         fractional_scale::FractionalScaleHandler,
         input_method::{InputMethodHandler, PopupSurface as ImPopupSurface},
         output::OutputHandler,
@@ -105,6 +109,29 @@ impl CompositorHandler for PhanteonState {
     }
 }
 
+impl DmabufHandler for PhanteonState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let valid = self.dmabuf_importer.as_ref().is_some_and(|import| import(&dmabuf));
+        if valid {
+            if notifier.successful::<Self>().is_err() {
+                log::warn!("[PhanteonWM/Dmabuf] el cliente se fue antes de recibir su wl_buffer");
+            }
+        } else {
+            log::debug!(
+                "[PhanteonWM/Dmabuf] buffer rechazado: {:?} {}x{}",
+                dmabuf.format(),
+                dmabuf.width(),
+                dmabuf.height()
+            );
+            notifier.failed();
+        }
+    }
+}
+
 impl ShmHandler for PhanteonState {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
@@ -137,6 +164,10 @@ impl XdgShellHandler for PhanteonState {
             }
         });
         surface.send_configure();
+        log::info!(
+            "[PhanteonWM] ventana nueva (xdg_toplevel) -> configure {}",
+            if mobile { format!("{}x{} maximizada", workarea.size.w, workarea.size.h) } else { "libre".to_string() }
+        );
 
         let wl_surf = surface.wl_surface().clone();
         let window = Window::new_wayland_window(surface);
@@ -156,6 +187,11 @@ impl XdgShellHandler for PhanteonState {
 
         self.space.map_element(window, pos, true);
         self.focus_surface(Some(wl_surf));
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        let wl = surface.wl_surface().clone();
+        self.refresh_app_id(&wl);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -397,6 +433,7 @@ impl XdgActivationHandler for PhanteonState {
 
 delegate_compositor!(PhanteonState);
 delegate_shm!(PhanteonState);
+delegate_dmabuf!(PhanteonState);
 delegate_xdg_shell!(PhanteonState);
 delegate_layer_shell!(PhanteonState);
 delegate_seat!(PhanteonState);
