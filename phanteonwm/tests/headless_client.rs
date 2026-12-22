@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![deny(warnings)]
+
 //! Prueba de integración: compositor PhanteonWM sin pantalla + cliente Wayland real.
 //!
 //! El servidor corre en el hilo principal (su estado no es `Send`) y el cliente en un hilo
@@ -275,4 +277,119 @@ fn dmabuf_global_is_absent_until_a_gpu_renderer_enables_it() {
 fn dmabuf_global_is_advertised_with_feedback_when_enabled() {
     let version = dmabuf_global_version(true).expect("linux-dmabuf debe anunciarse");
     assert!(version >= 4, "se necesita v4 (feedback) para que Mesa elija GPU, vimos v{version}");
+}
+
+#[test]
+fn privileged_globals_hidden_from_sandboxed_clients() {
+    use smithay::wayland::security_context::SecurityContext;
+
+    let mut event_loop: EventLoop<'static, PhanteonState> = EventLoop::try_new().unwrap();
+    let mut display: Display<PhanteonState> = Display::new().unwrap();
+    let mut state = PhanteonState::new(
+        display.handle(),
+        event_loop.handle(),
+        CompositorConfig::default(),
+        Size::from((OUT_W, OUT_H)),
+    );
+
+    let (priv_srv, priv_cli) = UnixStream::pair().unwrap();
+    let (sand_srv, sand_cli) = UnixStream::pair().unwrap();
+    let priv_handle = display
+        .handle()
+        .insert_client(priv_srv, std::sync::Arc::new(phanteonwm::security::ClientState::new(None)))
+        .unwrap();
+    let sec_ctx = SecurityContext {
+        sandbox_engine: Some("clauncher".into()),
+        app_id: Some("org.cosmic.untrusted".into()),
+        instance_id: Some("1".into()),
+        creator_client_id: priv_handle.id(),
+    };
+    let _sand_handle = display
+        .handle()
+        .insert_client(
+            sand_srv,
+            std::sync::Arc::new(phanteonwm::security::ClientState::new(Some(sec_ctx))),
+        )
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let h1 = std::thread::spawn(move || {
+        let c1 = Connection::from_socket(priv_cli).unwrap();
+        let (g1, _) = registry_queue_init::<App>(&c1).unwrap();
+        let has = |iface: &str| g1.contents().with_list(|l| l.iter().any(|g| g.interface == iface));
+        tx.send((
+            has("zwlr_layer_shell_v1"),
+            has("wp_security_context_manager_v1"),
+            has("ext_session_lock_manager_v1"),
+        ))
+        .unwrap();
+    });
+    let priv_vis = wait_for(&rx, &mut display, &mut event_loop, &mut state);
+    h1.join().unwrap();
+    assert_eq!(priv_vis, (true, true, true));
+
+    let (tx2, rx2) = mpsc::channel();
+    let h2 = std::thread::spawn(move || {
+        let c2 = Connection::from_socket(sand_cli).unwrap();
+        let (g2, _) = registry_queue_init::<App>(&c2).unwrap();
+        let has = |iface: &str| g2.contents().with_list(|l| l.iter().any(|g| g.interface == iface));
+        tx2.send((
+            has("zwlr_layer_shell_v1"),
+            has("wp_security_context_manager_v1"),
+            has("ext_session_lock_manager_v1"),
+            has("xdg_wm_base"),
+        ))
+        .unwrap();
+    });
+    let sand_vis = wait_for(&rx2, &mut display, &mut event_loop, &mut state);
+    h2.join().unwrap();
+    assert_eq!(sand_vis, (false, false, false, true));
+}
+
+#[test]
+fn shell_ipc_queries_and_controls_compositor_state() {
+    use phanteonwm::shell_ipc::{ShellRequest, process_shell_request};
+
+    let mut event_loop: EventLoop<'static, PhanteonState> = EventLoop::try_new().unwrap();
+    let mut display: Display<PhanteonState> = Display::new().unwrap();
+    let mut state = PhanteonState::new(
+        display.handle(),
+        event_loop.handle(),
+        CompositorConfig::default(),
+        Size::from((OUT_W, OUT_H)),
+    );
+
+    let (srv, cli) = UnixStream::pair().unwrap();
+    state.accept_client(srv, None);
+    let (tx, rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let h = std::thread::spawn(move || client_thread(cli, tx, go_rx));
+
+    let Msg::Mapped(_) = wait_for(&rx, &mut display, &mut event_loop, &mut state) else {
+        panic!("se esperaba Mapped");
+    };
+    pump(&mut display, &mut event_loop, &mut state);
+
+    let snap = process_shell_request(&mut state, ShellRequest::GetState);
+    assert!(!snap.home_mode);
+    assert_eq!(snap.windows.len(), 1);
+    assert_eq!(snap.windows[0].app_id, "org.cosmic.test");
+    assert!(snap.windows[0].focused);
+
+    let snap_home = process_shell_request(&mut state, ShellRequest::GoHome);
+    assert!(snap_home.home_mode);
+    assert_eq!(snap_home.last_gesture.as_deref(), Some("go_home"));
+
+    let snap_act = process_shell_request(
+        &mut state,
+        ShellRequest::ActivateWindow {
+            app_id: "org.cosmic.test".into(),
+        },
+    );
+    assert!(!snap_act.home_mode);
+    assert_eq!(snap_act.active_app_id.as_deref(), Some("org.cosmic.test"));
+
+    go_tx.send(()).unwrap();
+    let _ = wait_for(&rx, &mut display, &mut event_loop, &mut state);
+    h.join().unwrap();
 }

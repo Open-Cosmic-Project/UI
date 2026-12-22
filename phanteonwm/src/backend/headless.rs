@@ -28,6 +28,7 @@ pub fn run_headless(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         &mut display,
         config.socket_name.as_deref(),
     )?;
+    state.wayland_socket_name = Some(socket_name.clone());
 
     log::info!(
         "[PhanteonWM/Headless] Escuchando Wayland en WAYLAND_DISPLAY={}",

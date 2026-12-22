@@ -37,6 +37,7 @@ smithay = { version = "0.7", default-features = false, features = [
 ] }
 cosmic-core = { workspace = true }
 smithay-renderer-vulkan = "0.1"
+serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }

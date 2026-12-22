@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "creationde"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(product, values("phone", "desktop", "tablet"))',
+    'cfg(channel, values("eventhorizon", "quasar", "singularity", "pulsar", "nebula"))',
+] }
+
+[dependencies]
+glass-core = { path = "../../patches/glass-core" }
+wgpu = "0.19"
+raw-window-handle = "0.6"
+pollster = "0.3"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+nix = { workspace = true, features = ["poll"] }

@@ -130,6 +130,9 @@ pub struct PhanteonState {
     pub session_locked: bool,
     pub active_app_id: Option<String>,
     pub home_mode: bool,
+    pub wayland_socket_name: Option<String>,
+    pub gesture_seq: u64,
+    pub last_gesture: Option<String>,
 
     // Subcomponentes propios de CosmicOS
     pub watchdog: WindowWatchdog,
@@ -236,6 +239,9 @@ impl PhanteonState {
             session_locked: false,
             active_app_id: None,
             home_mode: true,
+            wayland_socket_name: None,
+            gesture_seq: 0,
+            last_gesture: None,
             watchdog: WindowWatchdog::default(),
             gestures: EdgeGestureDetector::default(),
         }
@@ -407,6 +413,12 @@ impl PhanteonState {
 
     /// Ejecuta una acción de gesto de borde del sistema (§9.2).
     pub fn handle_gesture_action(&mut self, action: TouchGestureAction) {
+        self.gesture_seq = self.gesture_seq.saturating_add(1);
+        self.last_gesture = Some(match action {
+            TouchGestureAction::GoHome => "go_home".to_string(),
+            TouchGestureAction::OpenNotifications => "open_notifications".to_string(),
+            TouchGestureAction::NavigateBack => "navigate_back".to_string(),
+        });
         match action {
             TouchGestureAction::GoHome => {
                 log::info!("[PhanteonWM/Gesture] Gesto Home: volviendo a CreationDE");
@@ -437,6 +449,49 @@ impl PhanteonState {
                 }
             }
         }
+    }
+
+    /// Activa y enfoca una ventana abierta por su `app_id`, saliendo de `home_mode`.
+    pub fn activate_window_by_id(&mut self, target_app_id: &str) -> bool {
+        let found = self
+            .space
+            .elements()
+            .find(|w| self.window_app_id(w).as_deref() == Some(target_app_id))
+            .cloned();
+        let Some(win) = found else {
+            return false;
+        };
+        let Some(wl) = win.wl_surface().map(|s| s.into_owned()) else {
+            return false;
+        };
+        self.space.raise_element(&win, true);
+        self.focus_surface(Some(wl));
+        true
+    }
+
+    /// Solicita cerrar la ventana abierta identificada por `app_id`.
+    pub fn close_window_by_id(&self, target_app_id: &str) -> bool {
+        for win in self.space.elements() {
+            if self.window_app_id(win).as_deref() == Some(target_app_id) {
+                if let Some(toplevel) = win.toplevel() {
+                    toplevel.send_close();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Devuelve el título actual de una ventana toplevel si fue declarado.
+    pub fn window_title(&self, window: &Window) -> Option<String> {
+        window.toplevel().and_then(|t| {
+            smithay::wayland::compositor::with_states(t.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    .and_then(|d| d.lock().ok().and_then(|g| g.title.clone()))
+            })
+        })
     }
 
     fn find_layer_surface(&self, target_layer: Layer) -> Option<WlSurface> {

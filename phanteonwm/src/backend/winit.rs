@@ -42,6 +42,7 @@ pub fn run_winit(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
         &mut display,
         config.socket_name.as_deref(),
     )?;
+    state.wayland_socket_name = Some(socket_name.clone());
 
     log::info!(
         "[PhanteonWM/Winit] Compositor listo en WAYLAND_DISPLAY={} ({}x{})",

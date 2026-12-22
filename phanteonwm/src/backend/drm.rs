@@ -582,6 +582,7 @@ pub fn run_drm(config: CompositorConfig) -> Result<(), Box<dyn Error>> {
     }
 
     let socket_name = setup_wayland_sources(&event_loop, &mut display, config.socket_name.as_deref())?;
+    state.wayland_socket_name = Some(socket_name.clone());
 
     // Configurar libinput sobre la sesión libseat
     let mut libinput_ctx = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));

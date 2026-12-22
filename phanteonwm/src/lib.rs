@@ -16,5 +16,6 @@ pub mod gestures;
 pub mod handlers;
 pub mod input;
 pub mod security;
+pub mod shell_ipc;
 pub mod state;
 pub mod watchdog;

@@ -157,6 +157,15 @@ pub fn setup_wayland_sources(
         TimeoutAction::ToDuration(PING_INTERVAL)
     })?;
 
+    let shell_sock = crate::shell_ipc::default_shell_socket_path();
+    if let Err(err) = crate::shell_ipc::register_shell_ipc_source(&handle, &shell_sock) {
+        log::warn!(
+            "[PhanteonWM/ShellIPC] No se pudo crear socket de shell ({}): {}",
+            shell_sock.display(),
+            err
+        );
+    }
+
     Ok(bound_name)
 }
 
